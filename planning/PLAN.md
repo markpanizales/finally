@@ -454,3 +454,86 @@ The container is designed to deploy to AWS App Runner, Render, or any container 
 - Portfolio visualization: heatmap renders with correct colors, P&L chart has data points
 - AI chat (mocked): send a message, receive a response, trade execution appears inline
 - SSE resilience: disconnect and verify reconnection
+
+---
+
+## 13. Review Feedback — Questions, Clarifications & Simplifications
+
+This section captures open questions and feedback after a doc review, intended to be resolved before downstream agents (portfolio, chat, frontend) lock in implementation choices. The market data subsystem is already complete (see `MARKET_DATA_SUMMARY.md`), so feedback there is informational only.
+
+### A. Open Questions
+
+**Trade execution**
+1. **What is "current price" for a market order?** The latest `PriceCache` value? If the cache is stale (Massive free tier polls every 15s), a buy executes at a price up to 15 seconds old. Acceptable, but the spec should say so explicitly. Should `/api/portfolio/trade` reject if the cached timestamp is older than some threshold?
+2. **Fractional shares — what's the UX?** The schema is `REAL`, so 0.0001 AAPL is allowed. Is there a minimum quantity? Decimal-place display? Or should v1 enforce integer quantities and add fractional later?
+3. **Selling more than owned / buying with insufficient cash** — what does the API return? 400 with a structured error? The frontend needs to know how to render this, and the LLM needs the same shape so it can explain failures to the user.
+
+**Watchlist**
+4. **Adding an unknown ticker** — what happens if a user types `XYZQ`? Massive will return nothing; the simulator has no seed price. Reject up-front, or accept and show "no data"?
+5. **Removing a ticker the user has a position in** — allowed? Today the spec implies yes (positions and watchlist are independent), but the UI should make this clear (positions table still shows it; watchlist no longer does).
+6. **Does removing a ticker from the watchlist also stop polling/simulating it?** Section 6 says the data source covers tickers known to the system. Need to define whether tickers stick around because they're in `positions`, or are dropped as soon as the watchlist drops them.
+
+**Chat / LLM**
+7. **Conversation history window** — how many prior messages are sent in each prompt? Unbounded growth is a cost/latency risk. Suggest "last 20 messages" or "last 4k tokens, whichever is smaller."
+8. **Trade safety guardrails** — should the backend reject LLM-proposed trades that exceed some sanity threshold (e.g., > 50% of cash in one order)? Today the spec auto-executes anything that passes basic validation. A model hallucination could plausibly spend the entire balance on one ticker.
+9. **What action verbs are supported in `watchlist_changes`?** The example shows `"add"`. Confirm `"remove"` is the only other value.
+10. **What if the LLM proposes a trade for a ticker not in the watchlist or not in the price cache?** Auto-add to watchlist? Reject? Return error so the LLM can apologize?
+11. **How is "ask vs agree" disambiguated?** System prompt says "Execute trades when the user asks or agrees." Is this purely the LLM's judgment, or is there a backend rule (e.g., only execute when a previous assistant turn proposed the same trade)?
+12. **`POST /api/chat` request shape** — is it just `{message: string}`? Does it return the new message ID, executed trades with prices, validation errors, etc.? Schema should be specified.
+13. **Loading chat history on page reload** — there's no `GET /api/chat/history` endpoint. Either add one or document that chat starts blank each session.
+
+**Portfolio history**
+14. **`GET /api/portfolio/history`** — needs query parameters for time range (e.g., `?since=...&until=...&granularity=...`) or it returns all snapshots forever. After a few days of running, that's thousands of points.
+15. **`portfolio_snapshots` retention** — the table grows unbounded at 1 row/30s = 2,880 rows/day. Suggest a downsampling job (keep 30s for last hour, 1m for last day, 1h for older) or a hard cap.
+
+**Operational**
+16. **What happens if `OPENROUTER_API_KEY` is missing/invalid and `LLM_MOCK=false`?** The chat endpoint will fail at request time. Should startup validate the key (with a `models.list` ping) and fail fast, or auto-flip to mock mode with a warning?
+17. **Market hours** — real Massive prices are static after-hours. Should the simulator also pause overnight, or always run for demo punch?
+
+### B. Inconsistencies to Resolve
+
+1. **Volume strategy mismatch.** Section 4 says "the `db/` directory in the project root maps to `/app/db`" (a bind mount). Section 11's example uses `-v finally-data:/app/db` (a named Docker volume). Pick one. Bind mount is friendlier for dev (you can `sqlite3 db/finally.db` directly); named volume is cleaner for prod. Suggest bind mount for the start scripts and document named-volume as an alternative.
+2. **SSE cadence vs price-change cadence.** Section 6 says SSE pushes every ~500ms, but Massive free tier only refreshes every 15s. The doc should distinguish "push frequency" (how often the server emits) from "refresh frequency" (how often the underlying value changes), and clarify that with Massive most of those ticks are duplicates. (The implementation already uses a version counter, so it's likely change-only — verify and document.)
+3. **Background task count.** Section 3 implies one background task ("market data polling/sim"); Section 7 introduces a second (portfolio snapshots every 30s). Section 9 implicitly adds nothing for chat. Be explicit about all background tasks in one place.
+4. **Charting library guidance is contradictory.** Section 10 says "Canvas-based charting library preferred (Lightweight Charts or Recharts)." Recharts is SVG-based, not canvas. Lightweight Charts is canvas. Pick one (Lightweight Charts seems aligned with the trading-terminal aesthetic and price/sparkline performance).
+5. **Table naming.** `users_profile` is singular+singular hybrid; conventional SQL style is plural (`users`) or singular throughout. Minor, but the rest of the schema uses plural (`positions`, `trades`, `chat_messages`).
+
+### C. Missing Details Worth Specifying
+
+1. **Response shapes for every endpoint.** Each table row says "current positions, cash balance, total value, unrealized P&L" — but the JSON shape (field names, types, nesting) isn't specified. Lock this down so frontend and backend agents don't drift.
+2. **SSE event shape.** Section 6 lists fields but doesn't show a sample event. Add a concrete `event: price\ndata: {...}\n\n` example.
+3. **Error response convention.** RFC 7807 problem details? `{error, code, message}`? Whatever is chosen, document it once and reuse.
+4. **Ticker validation rules.** Uppercase enforced? Length limits? Allowed characters? (Polygon/Massive accepts symbols like `BRK.B` — does the schema?)
+5. **Indexes.** No indexes are specified beyond primary keys and uniqueness. At minimum: `trades(user_id, executed_at)`, `chat_messages(user_id, created_at)`, `portfolio_snapshots(user_id, recorded_at)`.
+6. **Concurrency model.** SQLite + multiple SSE clients + background snapshot writer + trade execution — is everything serialized through a single async lock, or does each handler open its own connection? Document the chosen approach (WAL mode? `check_same_thread=False`?).
+7. **`.dockerignore`.** Mentioned implicitly via gitignore but a separate `.dockerignore` is needed to keep `node_modules`, `__pycache__`, `.venv`, `db/`, etc. out of the build context.
+8. **Healthcheck.** `/api/health` exists; the Dockerfile should include a `HEALTHCHECK` instruction that uses it.
+9. **Frontend test framework.** Section 12 says "React Testing Library or similar" but doesn't pick a runner (Vitest vs Jest). Next.js 14+ defaults to Jest; Vitest is faster. Pick one.
+10. **CI.** No mention of GitHub Actions or any CI config — is that out of scope, or to be added by a later agent?
+
+### D. Simplification Opportunities
+
+1. **Drop `users_profile` for v1.** A single global `cash_balance` could live in a 1-row `app_state` table (or even a JSON file), removing the `user_id` plumbing without losing real functionality. The current design pays the cost of multi-user (every query joins or filters by `user_id`) without any of the benefit. **Either commit to multi-user fully or drop the `user_id` columns.** The middle ground is the worst of both.
+2. **Drop the Windows PowerShell scripts.** Most developers using Docker on Windows already run WSL2 (which executes `start_mac.sh` natively) or use Docker Desktop's GUI. Replace both pairs of scripts with a single `Makefile` (`make start`, `make stop`, `make logs`) — or, even simpler, just commit a one-line `docker compose up` command and let `docker-compose.yml` do the work. This removes ~4 files and a maintenance surface.
+3. **Use `docker-compose.yml` as the primary entry point, not "optional."** A single `docker compose up` is the most universally understood "run this thing" command in 2026, works on Mac/Windows/Linux identically, handles env files, ports, and volumes declaratively, and eliminates the start/stop scripts entirely.
+4. **Auto-enable `LLM_MOCK` when `OPENROUTER_API_KEY` is empty.** First-time users without an API key get a working app with canned responses, instead of a broken chat panel. Removes one source of "why doesn't this work?" confusion.
+5. **Reconstruct portfolio history from trades + cached prices instead of `portfolio_snapshots`.** The trades table is append-only and authoritative; combined with current prices (and historical prices from Massive if available), the full history can be computed on demand. Removes one background task, one table, and the retention question. Tradeoff: querying becomes more expensive — but for a single-user demo with hundreds of trades max, that's fine.
+6. **Drop `chat_messages.actions`.** Trades are already logged in the `trades` table with timestamps. Walk forward from the message's `created_at` to find executed actions, or annotate the assistant's `content` with action markers the frontend can parse. One less denormalized JSON column.
+7. **Drop the heatmap from v1.** A treemap is genuinely complex (hierarchical layout, label fitting, animation on resize) and shines when there are 30+ positions. With 1-10 positions in a demo, a horizontal bar chart of position weights colored by P&L conveys the same information with a fraction of the implementation effort. Heatmap can be a v2 polish pass.
+8. **Make the chat panel non-collapsible for v1.** Collapsibility adds animation, layout reflow, persisted state, and a keyboard shortcut to design. Fix it docked-right at a fixed width; ship faster.
+9. **Skip integer-vs-fractional debate: enforce integer quantities.** Easier validation, cleaner numbers in the UI, no rounding bugs in P&L. Doesn't reduce demo value at all.
+10. **Combine "default watchlist" and "default seed prices" lists.** Section 7 lists 10 default watchlist tickers; the simulator already has seed prices for these. Cross-reference them in one place to keep them in sync.
+11. **Drop the Massive integration from the core deliverable.** The simulator is sufficient for a compelling demo, has correlation and shock events for drama, runs offline, and removes a paid-API dependency. Massive could move to a "stretch goal" doc. (The market data subsystem already supports this cleanly via the factory; this is purely a docs/scope question.)
+12. **Drop the "Optional Cloud Deployment" paragraph.** It dilutes scope. If it ships, mention it in a `deploy/README.md`. If it doesn't, no one notices.
+13. **Drop `RAW`/`TEXT` for ISO timestamps in favor of `INTEGER` Unix epoch.** Smaller, sortable, no parsing needed. Matter of taste, but TEXT timestamps tend to bite in unexpected ways (timezone, microsecond precision). If sticking with TEXT, document the format (`YYYY-MM-DDTHH:MM:SS.sssZ`).
+
+### E. Out-of-Scope Decisions Worth Acknowledging
+
+These are deliberately out of scope per the spec, but the document should call them out so reviewers don't assume oversight rather than choice:
+
+- **No authentication / multi-user.** Schema has `user_id` plumbing but it's vestigial.
+- **No order book, limit orders, stop-loss, options.** Market orders only.
+- **No realistic transaction costs, slippage, or borrowing.** Instant fill at cache price, no fees, no margin.
+- **No persistence of sparkline data across page reloads.** Chart fills in over time on each load.
+- **No explicit handling of stock splits, dividends, or corporate actions.** (Especially relevant if Massive is enabled and a position spans an action.)
+- **No rate limiting on `/api/chat` or anywhere else.** Trivially exploitable from `localhost`, which is fine for a single-user local app.
